@@ -1,22 +1,17 @@
-# Build the app by calling pkg-config to find Qt 6 Widgets flags.
-CXX ?= g++
-QT6_CFLAGS := $(shell pkg-config --cflags Qt6Widgets)
-QT6_LIBS   := $(shell pkg-config --libs Qt6Widgets)
+TARGET := bin/kinetic-qt-scroll
+SOURCES := main.cpp kinetic.cpp
+HEADERS := kinetic.h
 
-TARGET := kinetic-qt-scroll
-SOURCE := main.cpp
-OBJECT := main.o
+QT6_CFLAGS := $(shell pkg-config --cflags Qt6Widgets)
+QT6_LIBS := $(shell pkg-config --libs Qt6Widgets)
 
 .PHONY: all clean
 
 all: $(TARGET)
 
-# -fPIC is needed to build against the system Qt libraries on this distro.
-$(OBJECT): $(SOURCE)
-	$(CXX) -std=c++17 -fPIC $(QT6_CFLAGS) -c $(SOURCE) -o $(OBJECT)
-
-$(TARGET): $(OBJECT)
-	$(CXX) $(OBJECT) -o $(TARGET) $(QT6_LIBS)
+$(TARGET): $(SOURCES) $(HEADERS)
+	@mkdir -p $(@D)
+	$(CXX) -std=c++17 -fPIC $(QT6_CFLAGS) $(SOURCES) -o $@ $(QT6_LIBS)
 
 clean:
-	rm -f $(TARGET) $(OBJECT)
+	rm -rf bin
