@@ -1,7 +1,7 @@
 # clangd configuration so Neovim can find Qt 6 headers.
 CompileFlags:
   Add:
-    - -std=c++17
+    - -std=c++23
     - -I/usr/include/qt6
     - -I/usr/include/qt6/QtCore
     - -I/usr/include/qt6/QtGui

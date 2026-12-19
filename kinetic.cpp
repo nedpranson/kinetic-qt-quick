@@ -1,311 +1,391 @@
 #include "kinetic.h"
 
+#include <QAbstractScrollArea>
+#include <QElapsedTimer>
+#include <QEvent>
+#include <QScrollBar>
+#include <QTimer>
+#include <QVariant>
+#include <QWheelEvent>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <utility>
+#include <vector>
 
 namespace {
-constexpr double kWindowMs = 150.0;
-constexpr double kTauMs = 50.0;
-constexpr double kSensitivity = 2.5;
-constexpr double kCoastFriction = 4.0;
-constexpr double kStopThreshold = 0.1;
-constexpr double kMemoryFriction = 0.5;
-constexpr double kWheelStep = 96.0;
-constexpr double kWheelDurationMs = 110.0;
-constexpr double kEpsilon = 1e-6;
 
-double clamp(double v, double lo, double hi) {
-    assert(lo <= hi);
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
+constexpr double Epsilon = 1e-6;
+constexpr auto EnabledProperty = "kinetic::Enabled";
 
-int sign(double v) {
-    if (v > 0.0) return 1;
-    if (v < 0.0) return -1;
-    return 0;
-}
-}
+struct ScrollSample {
+    double T = 0.0;
+    double Delta = 0.0;
+};
 
-KineticScroll::KineticScroll(double min_offset_, double max_offset_, double offset_) {
-    assert(min_offset_ <= max_offset_);
-    min_offset = min_offset_;
-    max_offset = max_offset_;
-    offset = clamp(offset_, min_offset, max_offset);
-}
+struct ScrollState {
+    KineticConfig Cfg;
 
-void KineticScroll::set_bounds(double min_offset_, double max_offset_) {
-    assert(min_offset_ <= max_offset_);
-    if (min_offset_ == min_offset && max_offset_ == max_offset) return;
+    double Offset = 0.0;
+    double MinOffset = -std::numeric_limits<double>::infinity();
+    double MaxOffset =  std::numeric_limits<double>::infinity();
 
-    const double old_offset = offset;
-    min_offset = min_offset_;
-    max_offset = max_offset_;
-    offset = clamp(offset, min_offset, max_offset);
+    std::vector<ScrollSample> Samples;
+    bool GestureActive = false;
 
-    if (coasting && offset != old_offset) {
-        coasting = false;
-        coast_v0 = 0.0;
-    }
-    if (wheel_animating) {
-        wheel_from = clamp(wheel_from, min_offset, max_offset);
-        wheel_target = clamp(wheel_target, min_offset, max_offset);
-        if (std::abs(wheel_target - offset) < kEpsilon) {
-            wheel_animating = false;
-            offset = wheel_target;
-        }
-    }
-}
+    bool Coasting = false;
+    double CoastX0 = 0.0;
+    double CoastV0 = 0.0;
+    double CoastElapsedS = 0.0;
 
-void KineticScroll::set_offset(double value) {
+    double MemoryV = 0.0;
+    double MemoryT = 0.0;
+
+    bool WheelAnimating = false;
+    double WheelFrom = 0.0;
+    double WheelTarget = 0.0;
+    double WheelElapsedMs = 0.0;
+};
+
+void SetBounds(ScrollState* s, double min_offset, double max_offset) {
     assert(min_offset <= max_offset);
-    offset = clamp(value, min_offset, max_offset);
-    coasting = false;
-    wheel_animating = false;
-    samples.clear();
-    gesture_active = false;
-    moved = false;
-    tap_candidate = false;
-}
+    if (min_offset == s->MinOffset && max_offset == s->MaxOffset)
+        return;
 
-void KineticScroll::begin(double t_ms) {
-    assert(std::isfinite(t_ms));
-    (void)t_ms;
-    wheel_animating = false;
-    tap_candidate = coasting;
-    if (coasting) {
-        coasting = false;
-        coast_v0 = 0.0;
+    const double OldOffset = s->Offset;
+    s->MinOffset = min_offset;
+    s->MaxOffset = max_offset;
+    s->Offset = std::clamp(s->Offset, s->MinOffset, s->MaxOffset);
+
+    if (s->Coasting && s->Offset != OldOffset)
+        s->Coasting = false;
+    if (s->WheelAnimating) {
+        s->WheelFrom = std::clamp(s->WheelFrom, s->MinOffset, s->MaxOffset);
+        s->WheelTarget = std::clamp(s->WheelTarget, s->MinOffset, s->MaxOffset);
     }
-    samples.clear();
-    gesture_active = true;
-    moved = false;
 }
 
-void KineticScroll::update(double displacement, double t_ms) {
+void Update(ScrollState* s, double displacement, double t_ms) {
     assert(std::isfinite(displacement));
     assert(std::isfinite(t_ms));
-    if (!gesture_active) {
-        begin(t_ms);
-    }
-
-    if (displacement != 0.0) {
-        offset = clamp(offset - kSensitivity * displacement, min_offset, max_offset);
-        moved = true;
-    }
-    samples.push_back({t_ms, displacement});
+    if (displacement != 0.0)
+        s->Offset = std::clamp(s->Offset - s->Cfg.Sensitivity * displacement, s->MinOffset, s->MaxOffset);
+    s->Samples.push_back({ .T = t_ms, .Delta = displacement });
 }
 
-static double estimate_velocity(const std::vector<ScrollSample>& history, double release_t_ms) {
-    if (history.size() < 2) return 0.0;
+double EstimateVelocity(const std::vector<ScrollSample>& history, double release_t_ms, const KineticConfig& cfg) {
+    if (history.size() < 2)
+        return 0.0;
 
-    std::vector<ScrollSample> samples = history;
-    if (samples.empty() || release_t_ms < samples.back().t_ms) {
-        if (!samples.empty()) release_t_ms = samples.back().t_ms;
-    }
-    samples.push_back({release_t_ms, 0.0});
-
-    const double tL = samples.back().t_ms;
-    const double cutoff = tL - kWindowMs;
-    std::vector<ScrollSample> window;
-    window.reserve(samples.size());
-    for (const auto& s : samples) {
-        if (s.t_ms >= cutoff) window.push_back(s);
-    }
-    if (window.size() < 2) return 0.0;
+    const double cutoff = release_t_ms - cfg.ObservationWindowMs;
 
     double weighted_disp = 0.0;
     double weighted_time = 0.0;
-    for (std::size_t i = 1; i < window.size(); ++i) {
-        const double dt = window[i].t_ms - window[i - 1].t_ms;
-        if (dt <= 0.0) continue;
-        const double w = std::exp(-(tL - window[i].t_ms) / kTauMs);
-        weighted_disp += w * window[i].d;
-        weighted_time += w * dt;
+    bool has_prev = false;
+    double prev_t = 0.0;
+
+    auto add_sample = [&](double t, double delta) {
+        if (!has_prev) {
+            prev_t = t;
+            has_prev = true;
+            return;
+        }
+        const double dt = t - prev_t;
+        prev_t = t;
+        if (dt <= 0.0)
+            return;
+        const double weight = std::exp(-(release_t_ms - t) / cfg.EstimatorTauMs);
+        weighted_disp += weight * delta;
+        weighted_time += weight * dt;
+    };
+
+    for (const ScrollSample& sample : history) {
+        if (sample.T >= cutoff)
+            add_sample(sample.T, sample.Delta);
     }
-    if (weighted_time <= 0.0) return 0.0;
+    add_sample(release_t_ms, 0.0);
+
+    if (weighted_time <= 0.0)
+        return 0.0;
     return 1000.0 * weighted_disp / weighted_time;
 }
 
-bool KineticScroll::end(double t_ms) {
-    assert(std::isfinite(t_ms));
-    if (!gesture_active) return false;
-    gesture_active = false;
+void End(ScrollState* s, double t_ms) {
+    s->GestureActive = false;
 
-    if (!moved && tap_candidate) {
-        samples.clear();
-        tap_candidate = false;
-        moved = false;
-        coasting = false;
-        coast_v0 = 0.0;
-        return true;
-    }
+    const double u = EstimateVelocity(s->Samples, t_ms, s->Cfg);
+    s->Samples.clear();
 
-    double release_t = t_ms;
-    if (!samples.empty() && release_t < samples.back().t_ms) {
-        release_t = samples.back().t_ms;
-    }
-
-    const double u = estimate_velocity(samples, release_t);
-    samples.clear();
-    tap_candidate = false;
-    moved = false;
-
-    const double v_new = -kSensitivity * u;
-
-    double remembered = 0.0;
-    if (has_memory) {
-        const double age_s = std::max(0.0, release_t - memory_t_ms) / 1000.0;
-        remembered = memory_v * std::exp(-kMemoryFriction * age_s);
-    }
+    const double v_new = -s->Cfg.Sensitivity * u;
+    const double age_s = (t_ms - s->MemoryT) / 1000.0;
+    const double remembered = s->MemoryV * std::exp(-s->Cfg.MemoryFriction * age_s);
 
     double v0 = v_new;
-    if (sign(v_new) != 0 && sign(v_new) == sign(remembered)) {
+    if (v_new != 0.0 && remembered != 0.0 && std::signbit(v_new) == std::signbit(remembered))
         v0 = v_new + remembered;
-    }
 
-    if (std::abs(v0) >= kStopThreshold && v_new != 0.0) {
-        coasting = true;
-        coast_x0 = offset;
-        coast_v0 = v0;
-        coast_elapsed_s = 0.0;
-        coast_last_offset = offset;
-        has_memory = true;
-        memory_v = v0;
-        memory_t_ms = release_t;
+    if (std::abs(v0) >= s->Cfg.StopThreshold && v_new != 0.0) {
+        s->Coasting = true;
+        s->CoastX0 = s->Offset;
+        s->CoastV0 = v0;
+        s->CoastElapsedS = 0.0;
+        s->MemoryV = v0;
+        s->MemoryT = t_ms;
     } else {
-        coasting = false;
-        coast_v0 = 0.0;
+        s->Coasting = false;
     }
-
-    return false;
 }
 
-bool KineticScroll::press() {
-    if (coasting) {
-        coasting = false;
-        coast_v0 = 0.0;
-        return true;
-    }
-    return false;
+bool Press(ScrollState* s) {
+    return std::exchange(s->Coasting, false);
 }
 
-void KineticScroll::platform_momentum() {
-    coasting = false;
-    coast_v0 = 0.0;
-    wheel_animating = false;
-    samples.clear();
-    gesture_active = false;
-    moved = false;
-    tap_candidate = false;
-    has_memory = false;
-    memory_v = 0.0;
-    memory_t_ms = 0.0;
-}
-
-bool KineticScroll::wheel(int notches) {
-    if (notches == 0) return false;
-
-    const double step = -static_cast<double>(notches) * kWheelStep;
-    double base = offset;
-    if (wheel_animating) {
-        const double dir = wheel_target - wheel_from;
-        if (dir == 0.0 || (dir > 0.0 && step > 0.0) || (dir < 0.0 && step < 0.0)) {
-            base = wheel_target;
-        } else {
-            base = offset;
-        }
+bool Wheel(ScrollState* s, int notches) {
+    const double step = -static_cast<double>(notches) * s->Cfg.WheelStep;
+    double base = s->Offset;
+    if (s->WheelAnimating) {
+        const double dir = s->WheelTarget - s->WheelFrom;
+        if (dir == 0.0 || (dir > 0.0 && step > 0.0) || (dir < 0.0 && step < 0.0))
+            base = s->WheelTarget;
     }
 
-    const double target = clamp(base + step, min_offset, max_offset);
-    if (std::abs(target - offset) < kEpsilon) {
-        wheel_animating = false;
-        wheel_target = offset;
-        wheel_from = offset;
+    const double target = std::clamp(base + step, s->MinOffset, s->MaxOffset);
+    if (std::abs(target - s->Offset) < Epsilon) {
+        s->WheelAnimating = false;
         return false;
     }
 
-    wheel_from = offset;
-    wheel_target = target;
-    wheel_elapsed_ms = 0.0;
-    wheel_animating = true;
-    coasting = false;
-    coast_v0 = 0.0;
+    s->WheelFrom = s->Offset;
+    s->WheelTarget = target;
+    s->WheelElapsedMs = 0.0;
+    s->WheelAnimating = true;
+    s->Coasting = false;
     return true;
 }
 
-void KineticScroll::tick(double dt_s) {
+void Tick(ScrollState* s, double dt_s) {
     assert(std::isfinite(dt_s));
     assert(dt_s >= 0.0);
 
-    if (wheel_animating) {
-        wheel_elapsed_ms += dt_s * 1000.0;
-        const double q = std::min(1.0, wheel_elapsed_ms / kWheelDurationMs);
+    if (s->WheelAnimating) {
+        s->WheelElapsedMs += dt_s * 1000.0;
+        const double q = std::min(1.0, s->WheelElapsedMs / s->Cfg.WheelDurationMs);
         const double f = 1.0 - (1.0 - q) * (1.0 - q) * (1.0 - q);
-        offset = wheel_from + (wheel_target - wheel_from) * f;
-        if (q >= 1.0 || std::abs(wheel_target - offset) < kEpsilon) {
-            offset = wheel_target;
-            wheel_animating = false;
+        s->Offset = std::lerp(s->WheelFrom, s->WheelTarget, f);
+        if (q >= 1.0) {
+            s->Offset = s->WheelTarget;
+            s->WheelAnimating = false;
         }
         return;
     }
 
-    if (!coasting) return;
+    if (!s->Coasting)
+        return;
 
-    if (std::abs(offset - coast_last_offset) > 0.5) {
-        coasting = false;
-        coast_v0 = 0.0;
+    s->CoastElapsedS += dt_s;
+    const double exp_term = std::exp(-s->Cfg.CoastFriction * s->CoastElapsedS);
+    const double x = s->CoastX0 + (s->CoastV0 / s->Cfg.CoastFriction) * (1.0 - exp_term);
+    const double v = s->CoastV0 * exp_term;
+
+    if (x < s->MinOffset || x > s->MaxOffset) {
+        s->Offset = std::clamp(x, s->MinOffset, s->MaxOffset);
+        s->Coasting = false;
         return;
     }
 
-    coast_elapsed_s += dt_s;
-    const double exp_term = std::exp(-kCoastFriction * coast_elapsed_s);
-    const double c1 = coast_x0 + coast_v0 / kCoastFriction;
-    const double c2 = -coast_v0 / kCoastFriction;
-    double x = c1 + c2 * exp_term;
-    double v = -kCoastFriction * c2 * exp_term;
+    s->Offset = x;
+    if (std::abs(v) < s->Cfg.StopThreshold)
+        s->Coasting = false;
+}
 
-    if (x < min_offset) {
-        offset = min_offset;
-        coasting = false;
-        coast_v0 = 0.0;
-        coast_last_offset = offset;
+bool IsAnimating(const ScrollState* s) {
+    return s->Coasting || s->WheelAnimating;
+}
+
+class KineticHost final : public QObject {
+public:
+    KineticHost(QAbstractScrollArea* area, const KineticConfig& config)
+        : QObject(area), Area(area), Bar(area->verticalScrollBar()) {
+        State.Cfg = config;
+        SetBounds(&State, Bar->minimum(), Bar->maximum());
+        State.Offset = static_cast<double>(Bar->value());
+        LastAppliedBarValue = Bar->value();
+
+        Clock.start();
+
+        Timer.setInterval(static_cast<int>(std::lround(State.Cfg.FrameIntervalMs)));
+        Timer.setTimerType(Qt::PreciseTimer);
+        connect(&Timer, &QTimer::timeout, this, [this]() { TickFrame(); });
+
+        EndTimer.setSingleShot(true);
+        EndTimer.setInterval(static_cast<int>(std::lround(State.Cfg.GestureEndTimeoutMs)));
+        connect(&EndTimer, &QTimer::timeout, this, [this]() { FinishGesture(); });
+
+        Area->viewport()->installEventFilter(this);
+        Area->installEventFilter(this);
+        Bar->installEventFilter(this);
+
+        connect(Bar, &QScrollBar::rangeChanged, this, [this](int min, int max) {
+            SetBounds(&State, min, max);
+        });
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Wheel)
+            return HandleWheel(static_cast<QWheelEvent*>(event));
+
+        const bool is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick;
+        if (is_press && (watched == Area->viewport() || watched == Bar) && Press(&State))
+            return watched == Area->viewport();
+
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    bool HandleWheel(QWheelEvent* event) {
+        if (event->phase() == Qt::ScrollMomentum) {
+            // Our own coast is in charge; drop platform momentum to avoid doubling it.
+            FinishGesture();
+            event->accept();
+            return true;
+        }
+
+        const QPoint pixel = event->pixelDelta();
+        const QPoint angle = event->angleDelta();
+        const bool end_phase = event->phase() == Qt::ScrollEnd;
+        const bool has_phase = event->phase() != Qt::NoScrollPhase;
+        const bool has_pixel = pixel.y() != 0;
+        const bool has_angle = angle.y() != 0;
+        const bool discrete = !State.GestureActive && !has_phase && !has_pixel && has_angle && (angle.y() % 120 == 0);
+
+        if (event->phase() == Qt::ScrollBegin && !State.GestureActive)
+            BeginGesture();
+
+        if (!discrete && (has_pixel || has_angle || (State.GestureActive && has_phase))) {
+            const double dy = has_pixel ? static_cast<double>(pixel.y()) : static_cast<double>(angle.y()) / 8.0;
+            if (!State.GestureActive)
+                BeginGesture();
+            Update(&State, dy, NowMs());
+            ApplyOffset();
+
+            if (end_phase)
+                FinishGesture();
+            else if (!has_phase)
+                EndTimer.start();
+            else
+                EndTimer.stop();
+
+            event->accept();
+            return true;
+        }
+
+        if (discrete) {
+            State.Offset = static_cast<double>(Bar->value());
+            if (Wheel(&State, angle.y() / 120)) {
+                EnsureTimer();
+                ApplyOffset();
+                event->accept();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    double NowMs() {
+        return static_cast<double>(Clock.nsecsElapsed()) / 1000000.0;
+    }
+
+    void BeginGesture() {
+        State.Offset = static_cast<double>(Bar->value());
+        State.WheelAnimating = false;
+        State.Coasting = false;
+        State.Samples.clear();
+        State.GestureActive = true;
+    }
+
+    void FinishGesture() {
+        if (!State.GestureActive)
+            return;
+        EndTimer.stop();
+        End(&State, NowMs());
+        ApplyOffset();
+        if (IsAnimating(&State))
+            EnsureTimer();
+        else
+            Timer.stop();
+    }
+
+    void TickFrame() {
+        // Measured step: a late timer advances the animation further instead of slowing it.
+        // Clamped so a stall (debugger, window drag) doesn't make the coast jump.
+        const double now = NowMs();
+        const double dt_s = std::min(now - LastTickMs, 4.0 * State.Cfg.FrameIntervalMs) / 1000.0;
+        LastTickMs = now;
+
+        const int bar_value = Bar->value();
+        if (!IsAnimating(&State) || std::abs(bar_value - LastAppliedBarValue) > State.Cfg.ExternalMotionTolerance) {
+            State.Coasting = false;
+            State.WheelAnimating = false;
+            State.Offset = bar_value;
+            LastAppliedBarValue = bar_value;
+        } else {
+            Tick(&State, dt_s);
+        }
+
+        ApplyOffset();
+        if (!IsAnimating(&State))
+            Timer.stop();
+    }
+
+    void ApplyOffset() {
+        Bar->setValue(static_cast<int>(std::lround(State.Offset)));
+        LastAppliedBarValue = Bar->value();
+        State.Offset = LastAppliedBarValue;
+    }
+
+    void EnsureTimer() {
+        if (Timer.isActive())
+            return;
+        LastTickMs = NowMs();
+        Timer.start();
+    }
+
+    QAbstractScrollArea* Area;
+    QScrollBar* Bar = nullptr;
+    ScrollState State;
+    QTimer Timer;
+    QTimer EndTimer;
+    QElapsedTimer Clock;
+    int LastAppliedBarValue = 0;
+    double LastTickMs = 0.0;
+};
+
+}
+
+namespace kinetic {
+
+void Enable(QAbstractScrollArea* area, const KineticConfig& config) {
+    assert(area);
+    if (!area || area->property(EnabledProperty).toBool())
         return;
-    }
-    if (x > max_offset) {
-        offset = max_offset;
-        coasting = false;
-        coast_v0 = 0.0;
-        coast_last_offset = offset;
-        return;
-    }
-
-    offset = x;
-    coast_last_offset = offset;
-    if (std::abs(v) < kStopThreshold) {
-        coasting = false;
-        coast_v0 = 0.0;
-    }
+    assert(config.ObservationWindowMs > 0.0);
+    assert(config.EstimatorTauMs > 0.0);
+    assert(config.Sensitivity > 0.0);
+    assert(config.CoastFriction > 0.0);
+    assert(config.StopThreshold >= 0.0);
+    assert(config.MemoryFriction >= 0.0);
+    assert(config.WheelStep >= 0.0);
+    assert(config.WheelDurationMs > 0.0);
+    assert(config.GestureEndTimeoutMs >= 0.0);
+    assert(config.FrameIntervalMs > 0.0);
+    assert(config.ExternalMotionTolerance >= 0.0);
+    area->setProperty(EnabledProperty, true);
+    new KineticHost(area, config);
 }
 
-double KineticScroll::velocity() const {
-    if (wheel_animating) {
-        const double q = std::min(1.0, wheel_elapsed_ms / kWheelDurationMs);
-        const double dq_dt = 1.0 / (kWheelDurationMs / 1000.0);
-        const double df_dq = 3.0 * (1.0 - q) * (1.0 - q);
-        return (wheel_target - wheel_from) * df_dq * dq_dt;
-    }
-    if (!coasting) return 0.0;
-    const double exp_term = std::exp(-kCoastFriction * coast_elapsed_s);
-    return coast_v0 * exp_term;
-}
-
-bool KineticScroll::is_coasting() const {
-    return coasting;
-}
-
-bool KineticScroll::is_animating() const {
-    return coasting || wheel_animating;
 }
