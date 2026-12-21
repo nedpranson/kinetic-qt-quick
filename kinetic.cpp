@@ -1,19 +1,19 @@
 #include "kinetic.h"
 
-#include <QAbstractScrollArea>
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QEvent>
-#include <QScrollBar>
+#include <QMouseEvent>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QTimer>
-#include <QVariant>
+#include <QTouchEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
-#include <cstdlib>
-#include <limits>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -30,8 +30,8 @@ struct ScrollState {
     KineticConfig Cfg;
 
     double Offset = 0.0;
-    double MinOffset = -std::numeric_limits<double>::infinity();
-    double MaxOffset =  std::numeric_limits<double>::infinity();
+    double MinOffset = 0.0;
+    double MaxOffset = 0.0;
 
     std::vector<ScrollSample> Samples;
     bool GestureActive = false;
@@ -62,10 +62,8 @@ void SetBounds(ScrollState* s, double min_offset, double max_offset) {
 
     if (s->Coasting && s->Offset != OldOffset)
         s->Coasting = false;
-    if (s->WheelAnimating) {
-        s->WheelFrom = std::clamp(s->WheelFrom, s->MinOffset, s->MaxOffset);
-        s->WheelTarget = std::clamp(s->WheelTarget, s->MinOffset, s->MaxOffset);
-    }
+    s->WheelFrom = std::clamp(s->WheelFrom, s->MinOffset, s->MaxOffset);
+    s->WheelTarget = std::clamp(s->WheelTarget, s->MinOffset, s->MaxOffset);
 }
 
 void Update(ScrollState* s, double displacement, double t_ms) {
@@ -77,9 +75,6 @@ void Update(ScrollState* s, double displacement, double t_ms) {
 }
 
 double EstimateVelocity(const std::vector<ScrollSample>& history, double release_t_ms, const KineticConfig& cfg) {
-    if (history.size() < 2)
-        return 0.0;
-
     const double cutoff = release_t_ms - cfg.ObservationWindowMs;
 
     double weighted_disp = 0.0;
@@ -127,6 +122,7 @@ void End(ScrollState* s, double t_ms) {
     if (v_new != 0.0 && remembered != 0.0 && std::signbit(v_new) == std::signbit(remembered))
         v0 = v_new + remembered;
 
+    s->Coasting = false;
     if (std::abs(v0) >= s->Cfg.StopThreshold && v_new != 0.0) {
         s->Coasting = true;
         s->CoastX0 = s->Offset;
@@ -134,13 +130,14 @@ void End(ScrollState* s, double t_ms) {
         s->CoastElapsedS = 0.0;
         s->MemoryV = v0;
         s->MemoryT = t_ms;
-    } else {
-        s->Coasting = false;
     }
 }
 
 bool Press(ScrollState* s) {
-    return std::exchange(s->Coasting, false);
+    const bool was_active = s->Coasting || s->WheelAnimating;
+    s->Coasting = false;
+    s->WheelAnimating = false;
+    return was_active;
 }
 
 bool Wheel(ScrollState* s, int notches) {
@@ -175,10 +172,8 @@ void Tick(ScrollState* s, double dt_s) {
         const double q = std::min(1.0, s->WheelElapsedMs / s->Cfg.WheelDurationMs);
         const double f = 1.0 - (1.0 - q) * (1.0 - q) * (1.0 - q);
         s->Offset = std::lerp(s->WheelFrom, s->WheelTarget, f);
-        if (q >= 1.0) {
-            s->Offset = s->WheelTarget;
+        if (q >= 1.0)
             s->WheelAnimating = false;
-        }
         return;
     }
 
@@ -190,14 +185,8 @@ void Tick(ScrollState* s, double dt_s) {
     const double x = s->CoastX0 + (s->CoastV0 / s->Cfg.CoastFriction) * (1.0 - exp_term);
     const double v = s->CoastV0 * exp_term;
 
-    if (x < s->MinOffset || x > s->MaxOffset) {
-        s->Offset = std::clamp(x, s->MinOffset, s->MaxOffset);
-        s->Coasting = false;
-        return;
-    }
-
-    s->Offset = x;
-    if (std::abs(v) < s->Cfg.StopThreshold)
+    s->Offset = std::clamp(x, s->MinOffset, s->MaxOffset);
+    if (s->Offset != x || std::abs(v) < s->Cfg.StopThreshold)
         s->Coasting = false;
 }
 
@@ -207,48 +196,95 @@ bool IsAnimating(const ScrollState* s) {
 
 class KineticHost final : public QObject {
 public:
-    KineticHost(QAbstractScrollArea* area, const KineticConfig& config)
-        : QObject(area), Area(area), Bar(area->verticalScrollBar()) {
+    KineticHost(QQuickItem* area, const KineticConfig& config)
+        : QObject(area), Area(area) {
         State.Cfg = config;
-        SetBounds(&State, Bar->minimum(), Bar->maximum());
-        State.Offset = static_cast<double>(Bar->value());
-        LastAppliedBarValue = Bar->value();
+        UpdateBounds();
+        State.Offset = Value();
+        LastAppliedValue = State.Offset;
 
         Clock.start();
 
         Timer.setInterval(static_cast<int>(std::lround(State.Cfg.FrameIntervalMs)));
         Timer.setTimerType(Qt::PreciseTimer);
-        connect(&Timer, &QTimer::timeout, this, [this]() { TickFrame(); });
+        connect(&Timer, &QTimer::timeout, this, &KineticHost::TickFrame);
 
         EndTimer.setSingleShot(true);
         EndTimer.setInterval(static_cast<int>(std::lround(State.Cfg.GestureEndTimeoutMs)));
-        connect(&EndTimer, &QTimer::timeout, this, [this]() { FinishGesture(); });
+        connect(&EndTimer, &QTimer::timeout, this, &KineticHost::FinishGesture);
 
-        Area->viewport()->installEventFilter(this);
-        Area->installEventFilter(this);
-        Bar->installEventFilter(this);
-
-        connect(Bar, &QScrollBar::rangeChanged, this, [this](int min, int max) {
-            SetBounds(&State, min, max);
-        });
+        QCoreApplication::instance()->installEventFilter(this);
     }
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
         if (event->type() == QEvent::Wheel)
-            return HandleWheel(static_cast<QWheelEvent*>(event));
+            return IsInArea(watched) && HandleWheel(static_cast<QWheelEvent*>(event));
 
-        const bool is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick;
-        if (is_press && (watched == Area->viewport() || watched == Bar) && Press(&State))
-            return watched == Area->viewport();
+        const bool is_press = event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick
+            || event->type() == QEvent::TouchBegin;
+        if (is_press && (IsInArea(watched) || IsPointerInArea(watched, event))) {
+            if (Press(&State)) {
+                CancelFlick();
+                ApplyOffset();
+                Timer.stop();
+                event->accept();
+                return true;
+            }
+        }
 
         return QObject::eventFilter(watched, event);
     }
 
 private:
+    bool IsInArea(QObject* watched) const {
+        for (auto* item = qobject_cast<QQuickItem*>(watched); item; item = item->parentItem()) {
+            if (item == Area)
+                return true;
+        }
+        return false;
+    }
+
+    bool IsPointerInArea(QObject* watched, QEvent* event) const {
+        QPointF pos;
+        if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
+            pos = static_cast<QMouseEvent*>(event)->position();
+        } else if (event->type() == QEvent::TouchBegin) {
+            const auto* touch = static_cast<QTouchEvent*>(event);
+            if (touch->points().isEmpty())
+                return false;
+            pos = touch->points().at(0).position();
+        } else {
+            return false;
+        }
+
+        if (auto* item = qobject_cast<QQuickItem*>(watched))
+            pos = item->mapToScene(pos);
+        else if (!qobject_cast<QQuickWindow*>(watched))
+            return false;
+
+        return Area->contains(Area->mapFromScene(pos));
+    }
+
+    double Value() const {
+        return Area->property("contentY").toDouble();
+    }
+
+    void CancelFlick() {
+        QMetaObject::invokeMethod(Area, "cancelFlick");
+    }
+
+    void UpdateBounds() {
+        const double origin_y = Area->property("originY").toDouble();
+        const double min_offset = origin_y - Area->property("topMargin").toDouble();
+        const double max_offset = origin_y + Area->property("contentHeight").toDouble()
+            - Area->height() + Area->property("bottomMargin").toDouble();
+        SetBounds(&State, min_offset, std::max(min_offset, max_offset));
+    }
+
     bool HandleWheel(QWheelEvent* event) {
+        UpdateBounds();
         if (event->phase() == Qt::ScrollMomentum) {
-            // Our own coast is in charge; drop platform momentum to avoid doubling it.
             FinishGesture();
             event->accept();
             return true;
@@ -265,7 +301,14 @@ private:
         if (event->phase() == Qt::ScrollBegin && !State.GestureActive)
             BeginGesture();
 
-        if (!discrete && (has_pixel || has_angle || (State.GestureActive && has_phase))) {
+        if (discrete) {
+            State.Offset = Value();
+            if (!Wheel(&State, angle.y() / 120))
+                return false;
+            CancelFlick();
+            EnsureTimer();
+            ApplyOffset();
+        } else if (has_pixel || has_angle || (State.GestureActive && has_phase)) {
             const double dy = has_pixel ? static_cast<double>(pixel.y()) : static_cast<double>(angle.y()) / 8.0;
             if (!State.GestureActive)
                 BeginGesture();
@@ -278,22 +321,12 @@ private:
                 EndTimer.start();
             else
                 EndTimer.stop();
-
-            event->accept();
-            return true;
+        } else {
+            return false;
         }
 
-        if (discrete) {
-            State.Offset = static_cast<double>(Bar->value());
-            if (Wheel(&State, angle.y() / 120)) {
-                EnsureTimer();
-                ApplyOffset();
-                event->accept();
-                return true;
-            }
-        }
-
-        return false;
+        event->accept();
+        return true;
     }
 
     double NowMs() {
@@ -301,7 +334,8 @@ private:
     }
 
     void BeginGesture() {
-        State.Offset = static_cast<double>(Bar->value());
+        State.Offset = Value();
+        CancelFlick();
         State.WheelAnimating = false;
         State.Coasting = false;
         State.Samples.clear();
@@ -321,18 +355,16 @@ private:
     }
 
     void TickFrame() {
-        // Measured step: a late timer advances the animation further instead of slowing it.
-        // Clamped so a stall (debugger, window drag) doesn't make the coast jump.
         const double now = NowMs();
         const double dt_s = std::min(now - LastTickMs, 4.0 * State.Cfg.FrameIntervalMs) / 1000.0;
         LastTickMs = now;
 
-        const int bar_value = Bar->value();
-        if (!IsAnimating(&State) || std::abs(bar_value - LastAppliedBarValue) > State.Cfg.ExternalMotionTolerance) {
-            State.Coasting = false;
-            State.WheelAnimating = false;
-            State.Offset = bar_value;
-            LastAppliedBarValue = bar_value;
+        UpdateBounds();
+        const double value = Value();
+        if (!IsAnimating(&State) || std::abs(value - LastAppliedValue) > State.Cfg.ExternalMotionTolerance) {
+            Press(&State);
+            State.Offset = value;
+            LastAppliedValue = value;
         } else {
             Tick(&State, dt_s);
         }
@@ -343,9 +375,8 @@ private:
     }
 
     void ApplyOffset() {
-        Bar->setValue(static_cast<int>(std::lround(State.Offset)));
-        LastAppliedBarValue = Bar->value();
-        State.Offset = LastAppliedBarValue;
+        Area->setProperty("contentY", State.Offset);
+        State.Offset = LastAppliedValue = Value();
     }
 
     void EnsureTimer() {
@@ -355,13 +386,12 @@ private:
         Timer.start();
     }
 
-    QAbstractScrollArea* Area;
-    QScrollBar* Bar = nullptr;
+    QQuickItem* Area;
     ScrollState State;
     QTimer Timer;
     QTimer EndTimer;
     QElapsedTimer Clock;
-    int LastAppliedBarValue = 0;
+    double LastAppliedValue = 0.0;
     double LastTickMs = 0.0;
 };
 
@@ -369,23 +399,64 @@ private:
 
 namespace kinetic {
 
-void Enable(QAbstractScrollArea* area, const KineticConfig& config) {
-    assert(area);
+void Enable(QQuickItem* area, const KineticConfig& config) {
     if (!area || area->property(EnabledProperty).toBool())
         return;
-    assert(config.ObservationWindowMs > 0.0);
-    assert(config.EstimatorTauMs > 0.0);
-    assert(config.Sensitivity > 0.0);
-    assert(config.CoastFriction > 0.0);
-    assert(config.StopThreshold >= 0.0);
-    assert(config.MemoryFriction >= 0.0);
-    assert(config.WheelStep >= 0.0);
-    assert(config.WheelDurationMs > 0.0);
-    assert(config.GestureEndTimeoutMs >= 0.0);
-    assert(config.FrameIntervalMs > 0.0);
-    assert(config.ExternalMotionTolerance >= 0.0);
+    if (!area->inherits("QQuickFlickable")) {
+        qWarning("kinetic::Enable expects a Flickable, ListView or GridView");
+        return;
+    }
     area->setProperty(EnabledProperty, true);
     new KineticHost(area, config);
 }
 
 }
+
+namespace {
+
+class KineticAttached final : public QObject, private KineticConfig {
+    Q_OBJECT
+    QML_ATTACHED(KineticAttached)
+    Q_PROPERTY(bool enabled MEMBER Enabled WRITE SetEnabled)
+    Q_PROPERTY(double observationWindowMs MEMBER ObservationWindowMs)
+    Q_PROPERTY(double estimatorTauMs MEMBER EstimatorTauMs)
+    Q_PROPERTY(double sensitivity MEMBER Sensitivity)
+    Q_PROPERTY(double coastFriction MEMBER CoastFriction)
+    Q_PROPERTY(double stopThreshold MEMBER StopThreshold)
+    Q_PROPERTY(double memoryFriction MEMBER MemoryFriction)
+    Q_PROPERTY(double wheelStep MEMBER WheelStep)
+    Q_PROPERTY(double wheelDurationMs MEMBER WheelDurationMs)
+    Q_PROPERTY(double gestureEndTimeoutMs MEMBER GestureEndTimeoutMs)
+    Q_PROPERTY(double frameIntervalMs MEMBER FrameIntervalMs)
+    Q_PROPERTY(double externalMotionTolerance MEMBER ExternalMotionTolerance)
+
+public:
+    explicit KineticAttached(QObject* parent) : QObject(parent) {}
+
+    static KineticAttached* qmlAttachedProperties(QObject* object) {
+        return new KineticAttached(object);
+    }
+
+    void SetEnabled(bool enabled) {
+        if (!enabled || Enabled)
+            return;
+        Enabled = true;
+        QTimer::singleShot(0, this, [this]() {
+            if (auto* area = qobject_cast<QQuickItem*>(parent()))
+                kinetic::Enable(area, *this);
+        });
+    }
+
+private:
+    bool Enabled = false;
+};
+
+void RegisterQmlTypes() {
+    qmlRegisterUncreatableType<KineticAttached>("KineticQt", 1, 0, "Kinetic", "Kinetic is an attached property");
+}
+
+}
+
+Q_COREAPP_STARTUP_FUNCTION(RegisterQmlTypes)
+
+#include "kinetic.moc"
